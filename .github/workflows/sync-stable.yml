@@ -1,0 +1,112 @@
+name: Sync stable Happy Hare
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/sync-stable.yml
+      - .github/prepare-stable.sh
+
+permissions: {}
+concurrency:
+  group: sync-stable-happy-hare
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'Gadonk/Happy-Hare' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      action: ${{ steps.merge.outputs.action }}
+      candidate: ${{ steps.merge.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find the latest published stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/moggieuk/Happy-Hare/releases/latest \
+            --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare the release on top of the spool ID branch
+        id: merge
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: bash .github/prepare-stable.sh "$TAG"
+
+      # Manual and setup runs also test the current branch when already up to date.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: steps.merge.outputs.action != 'none' || github.event_name != 'schedule'
+        with:
+          python-version: '3.11'
+
+      - name: Check syntax, spool ID mapping and the full Happy Hare suite
+        if: steps.merge.outputs.action != 'none' || github.event_name != 'schedule'
+        working-directory: ${{ runner.temp }}/candidate
+        run: |
+          python -m compileall -q .
+          python -m pip install --disable-pip-version-check -r test/requirements.txt
+          PYTHONPATH=installer/lib/kconfiglib python - <<'PY'
+          import unittest
+          from test.test_mmu_slicer_tool_map import SpoolIdAutomapTestCase
+
+          suite = unittest.defaultTestLoader.loadTestsFromTestCase(SpoolIdAutomapTestCase)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if (result.testsRun < 13 or not result.wasSuccessful()
+                  or result.skipped or result.expectedFailures):
+              raise SystemExit("All 13 original spool ID tests must run and pass.")
+          PY
+          make NO_VENV=1 ALL=1 test
+
+  publish:
+    needs: check
+    if: needs.check.outputs.action == 'merge' || needs.check.outputs.action == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      # The write job never runs code from the candidate or consumes test artifacts.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Rebuild the merge on a fresh runner
+        id: merge
+        run: bash .github/prepare-stable.sh "$TAG"
+
+      - name: Publish only the tested merge, without rewriting history
+        env:
+          TESTED: ${{ needs.check.outputs.candidate }}
+          REBUILT: ${{ steps.merge.outputs.candidate }}
+          ACTION: ${{ steps.merge.outputs.action }}
+        run: |
+          if [[ -z $TESTED || $TESTED != "$REBUILT" ]]; then
+            echo "::error::The release, branch or merge changed during testing. Run again."
+            exit 1
+          fi
+          if [[ $ACTION == merge ]]; then
+            commit=$(git -C "$RUNNER_TEMP/candidate" rev-parse HEAD)
+            git push origin "$commit:refs/heads/feat/spool-id-automap"
+            echo "Published $TAG as $commit on feat/spool-id-automap." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # Mirror the original version tag for Moonraker's git describe.
+          # A missing tag is retried even when the branch already has the release.
+          git push origin "refs/tags/$TAG"
+          echo "Verified release tag $TAG on the fork." >> "$GITHUB_STEP_SUMMARY"
