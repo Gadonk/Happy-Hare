@@ -83,7 +83,9 @@ menu "Print start/end          (_MMU_SOFTWARE)"
   config CHOICE_SOFTWARE_AUTOMAP_STRATEGY_SPOOL_ID
     bool "spool_id"
     help
-      Exactly match on spool_id. Future option.
+      Match a physical Spoolman spool to exactly one gate. Pass SPOOL_IDS
+      in slicer tool order to MMU_START_SETUP, or include one (#42) marker
+      in each used filament name. Missing or ambiguous IDs stop setup.
 
   endchoice
 

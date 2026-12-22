@@ -63,6 +63,105 @@ class SlicerToolMapTestCase(unittest.TestCase):
         self.assertEqual(maps.slicer_color_rgb[0], (1., 0., 0.))
         self.assertEqual(mmu.tool_selected, 1)
 
+class SpoolIdAutomapTestCase(unittest.TestCase):
+
+    def setUp(self):
+        self.hh = session('boxturtle')
+        self.addCleanup(self.hh.close)
+        self.hh.boot()
+        self.hh.printer.harness_macro_effects['MMU_START_SETUP'] = (
+            lambda macro, gcmd: macro.run_body(gcmd))
+        sw_vars = self.hh.printer.lookup_object('gcode_macro _MMU_SOFTWARE_VARS')
+        sw_vars.variables = dict(sw_vars.variables, home_mmu=False, automap_strategy='spool_id')
+        self.maps = self.hh.mmu.gate_maps
+        for gate, spool_id in enumerate((3, 55)):
+            self.hh.place_filament(gate)
+            self.hh.run_gcode('MMU_GATE_MAP GATE=%d SPOOLID=%d AVAILABLE=1 COLOR=000000 MATERIAL=PLA QUIET=1'
+                              % (gate, spool_id))
+        self.assertEqual(self.maps.gate_spool_id, [3, 55, -1, -1])
+        self.assertEqual(self.hh.errors, [])
+
+    def setup_print(self, extra):
+        self.hh.run_gcode(
+            'MMU_START_SETUP INITIAL_TOOL=2 REFERENCED_TOOLS=0 PURGE_VOLUMES=0'
+            ' TOOL_COLORS=000000,000000,000000 TOOL_TEMPS=210,210,210 TOOL_MATERIALS=PLA,PLA,PLA ' + extra)
+
+    def test_explicit_ids_follow_tool_numbers_including_unused_slots(self):
+        self.setup_print('FILAMENT_NAMES=black,unused,black SPOOL_IDS=55,,3')
+        self.assertEqual(self.maps.ttg_map, [1, 1, 0, 3])
+        self.assertEqual(self.maps.slicer_tool_map['tools']['2']['spool_id'], 3)
+        self.assertEqual(self.maps.gate_spool_id, [3, 55, -1, -1])
+        self.assertEqual(self.hh.errors, [])
+
+    def test_profile_marker_preserves_name_and_leading_zeroes(self):
+        self.setup_print('FILAMENT_NAMES="(#55) Black,unused,PLA 1.75 (#003)"')
+        self.assertEqual(self.maps.ttg_map, [1, 1, 0, 3])
+        self.assertEqual(self.maps.slicer_tool_map['tools']['2']['name'], 'PLA 1.75 (#003)')
+
+    def test_explicit_ids_override_profile_markers(self):
+        self.setup_print('FILAMENT_NAMES="(#3) Black,unused,(#55) Black" SPOOL_IDS=55,,3')
+        self.assertEqual(self.maps.ttg_map, [1, 1, 0, 3])
+
+    def test_unmatched_second_spool_does_not_remap_first_tool(self):
+        with self.assertRaisesRegex(self.hh.gcode.error, 'T2.*99'):
+            self.setup_print('FILAMENT_NAMES=black,unused,black SPOOL_IDS=55,,99')
+        self.assertEqual(self.maps.ttg_map, [0, 1, 2, 3])
+
+    def test_wrong_list_length_fails_before_mapping(self):
+        with self.assertRaisesRegex(self.hh.gcode.error, 'SPOOL_IDS'):
+            self.setup_print('FILAMENT_NAMES=black,unused,black SPOOL_IDS=55,3')
+        self.assertEqual(self.maps.ttg_map, [0, 1, 2, 3])
+
+    def test_direct_command_uses_the_physical_spool_only(self):
+        self.hh.run_gcode('MMU_SLICER_TOOL_MAP TOOL=0 SPOOLID=55 AUTOMAP=spool_id')
+        self.assertEqual(self.maps.ttg_map[0], 1)
+        self.assertEqual(self.hh.errors, [])
+
+    def test_empty_gate_with_stale_id_stays_empty(self):
+        self.maps.gate_status[1] = 0
+        with self.assertRaisesRegex(self.hh.gcode.error, 'gate 1 is empty'):
+            self.hh.run_gcode('MMU_SLICER_TOOL_MAP TOOL=0 SPOOLID=55 AUTOMAP=spool_id')
+        self.assertEqual(self.maps.ttg_map[0], 0)
+        self.assertEqual(self.maps.gate_status[1], 0)
+
+    def test_missing_tool_data_cannot_leave_a_stale_mapping(self):
+        with self.assertRaisesRegex(self.hh.printer.command_error, 'T2'):
+            self.hh.run_gcode('MMU_START_SETUP INITIAL_TOOL=0 REFERENCED_TOOLS=0,2 TOOL_COLORS=000000 SPOOL_IDS=55')
+        with self.assertRaisesRegex(self.hh.printer.command_error, 'filament name'):
+            self.setup_print('FILAMENT_NAMES="(#55),extra,unused,(#3)"')
+        self.assertEqual(self.maps.ttg_map, [0, 1, 2, 3])
+
+    def test_wrong_parameter_does_not_fall_back_to_name(self):
+        with self.assertRaisesRegex(self.hh.gcode.error, 'SPOOLID'):
+            self.hh.run_gcode("MMU_SLICER_TOOL_MAP TOOL=0 SPOOL_IDS=3 NAME='(#55)' AUTOMAP=spool_id")
+        self.assertEqual(self.maps.ttg_map[0], 0)
+
+    def test_invalid_or_ambiguous_input_never_falls_back_to_color(self):
+        for params in ('SPOOLID=-1', 'SPOOLID=0', 'SPOOLID=55x', "NAME='PLA 55'", "NAME='(#3) (#55)'"):
+            with self.subTest(params=params), self.assertRaises(self.hh.gcode.error):
+                self.hh.run_gcode('MMU_SLICER_TOOL_MAP TOOL=2 COLOR=000000 AUTOMAP=spool_id ' + params)
+            self.assertEqual(self.maps.ttg_map[2], 2)
+
+    def test_duplicate_assignment_is_an_error(self):
+        self.maps.gate_spool_id[0] = 55
+        with self.assertRaisesRegex(self.hh.gcode.error, '55'):
+            self.hh.run_gcode('MMU_SLICER_TOOL_MAP TOOL=2 SPOOLID=55 AUTOMAP=spool_id')
+        self.assertEqual(self.maps.ttg_map[2], 2)
+
+    def test_skip_automap_and_unused_tools_do_not_require_ids(self):
+        self.hh.run_gcode('MMU_SLICER_TOOL_MAP TOOL=0 USED=0 AUTOMAP=spool_id')
+        self.hh.run_gcode('MMU_SLICER_TOOL_MAP SKIP_AUTOMAP=1')
+        self.setup_print('FILAMENT_NAMES=black,unused,black')
+        self.assertEqual(self.maps.ttg_map, [0, 1, 2, 3])
+        self.assertEqual(self.hh.errors, [])
+
+    def test_bypass_does_not_require_spool_ids(self):
+        self.hh.mmu._set_tool_selected(-2)
+        self.hh.run_gcode('MMU_START_SETUP INITIAL_TOOL=0 REFERENCED_TOOLS=0')
+        self.assertTrue(self.maps.slicer_tool_map['skip_automap'])
+        self.assertEqual(self.maps.ttg_map, [0, 1, 2, 3])
+
+
 class ColorAutomapTestCase(unittest.TestCase):
 
     def setUp(self):

@@ -36,6 +36,8 @@ class MmuSlicerToolMapCommand(BaseCommand):
         + "MATERIAL         = _text_ Filament material type\n"
         + "COLOR            = _text_ Filament color\n"
         + "NAME             = _text_ Filament name\n"
+        + "SPOOLID          = # Spoolman spool ID for TOOL with AUTOMAP=spool_id\n"
+        + "SPOOL_IDS        = Comma separated spool IDs in slicer tool order with AUTOMAP=spool_id and no TOOL\n"
         + "TEMP             = # Tool extruder temperature\n"
         + "USED             = [0|1] Whether tool being specified is used in print\n"
         + "PURGE_VOLUMES    = Command separated list of volumes (length: single, n_tool, 2x_n_tool, nxn_tool)\n"
@@ -50,7 +52,7 @@ class MmuSlicerToolMapCommand(BaseCommand):
         + f"--- Generally this is done by the Happy Hare print start macros ---\n"
         + f"{CMD} INITIAL_TOOL=0                            ...Set initial tool to 0\n"
         + f"{CMD} TOOL=0 COLOR=990304 TEMP=214 MATERIAL=pla ...Set tool 0 color, temp and type\n"
-        + f"{CMD} AUTOMAP=kkkkpla ...Set tool 0 color, temp and type\n"
+        + f"{CMD} TOOL=0 SPOOLID=42 AUTOMAP=spool_id         ...Map tool 0 to the gate holding spool 42\n"
     )
 
     def __init__(self, mmu):
@@ -99,15 +101,22 @@ class MmuSlicerToolMapCommand(BaseCommand):
         # One-print option to suppress automatic automap
         if skip_automap is not None:
             mmu.gate_maps.restore_automap_option(bool(skip_automap))
+        if mmu.gate_maps.slicer_tool_map.get('skip_automap'):
+            automap_strategy = AUTOMAP_NONE
 
         if tool >= 0:
             mmu.gate_maps.slicer_tool_map['tools'][str(tool)] = {'color': color, 'material': material, 'temp': temp, 'name': name, 'in_use': used}
             if used:
                 mmu.gate_maps.slicer_tool_map['referenced_tools'] = sorted(set(mmu.gate_maps.slicer_tool_map['referenced_tools'] + [tool]))
-                if not mmu.gate_maps.slicer_tool_map.get('skip_automap', False) and automap_strategy and automap_strategy != AUTOMAP_NONE:
+                if automap_strategy == AUTOMAP_SPOOL_ID:
+                    self._map_spools(gcmd, tool)
+                elif automap_strategy and automap_strategy != AUTOMAP_NONE:
                     mmu.gate_maps.automap_gate(tool, automap_strategy)
             if color:
                 mmu.gate_maps.update_slicer_color_rgb()
+            quiet = True
+        elif automap_strategy == AUTOMAP_SPOOL_ID:
+            self._map_spools(gcmd, tool)
             quiet = True
 
         if initial_tool is not None:
@@ -185,3 +194,26 @@ class MmuSlicerToolMapCommand(BaseCommand):
                 elif have_purge_map:
                     msg += "\nDETAIL=1 to see purge volume map"
             mmu.log_always(msg)
+
+    def _map_spools(self, gcmd, tool):
+        maps = self.mmu.gate_maps
+        if tool >= 0:
+            if gcmd.get('SPOOL_IDS', None) is not None:
+                raise gcmd.error("Use SPOOLID with TOOL, not SPOOL_IDS")
+            requested = {tool: gcmd.get('SPOOLID', None)}
+        else:
+            if gcmd.get('SPOOLID', None) is not None:
+                raise gcmd.error("SPOOLID requires TOOL. Use SPOOL_IDS for the full map")
+            ids = gcmd.get('SPOOL_IDS', None)
+            tools = maps.slicer_tool_map['referenced_tools']
+            if ids is None:
+                requested = dict.fromkeys(tools)
+            else:
+                ids = ids.split(',')
+                if len(ids) != len(maps.slicer_tool_map['tools']) or any(t >= len(ids) for t in tools):
+                    raise gcmd.error("SPOOL_IDS must have one entry per slicer tool, including unused tools")
+                requested = {t: ids[t].strip() for t in tools}
+        try:
+            maps.automap_spools(requested)
+        except MmuError as e:
+            raise gcmd.error(str(e))

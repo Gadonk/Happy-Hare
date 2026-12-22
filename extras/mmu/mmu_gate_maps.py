@@ -889,16 +889,47 @@ class MmuGateMaps:
 # AUTOMAP SUPPORT
 # -----------------------------------------------------------------------------------------------------------
 
+    def automap_spools(self, requested):
+        """Resolve all used tools before committing a single tool-to-gate map."""
+        tools = self.slicer_tool_map['tools']
+        mapping = list(self.ttg_map)
+        resolved = {}
+        for tool, value in requested.items():
+            if str(tool) not in tools:
+                raise MmuError("Missing slicer data for T%d" % tool)
+            if value is None:
+                # Ignore other numbers in the profile, such as a diameter or temperature.
+                markers = re.findall(r'\(#([0-9]+)\)', tools[str(tool)]['name'])
+                if len(markers) != 1:
+                    raise MmuError("T%d needs a spool ID in SPOOL_IDS or one (#123) marker in the filament name" % tool)
+                value = markers[0]
+            try:
+                spool_id = int(value) if re.fullmatch(r'[0-9]+', value) else 0
+            except ValueError:
+                spool_id = 0
+            if spool_id <= 0:
+                raise MmuError("T%d requires a positive Spoolman spool ID" % tool)
+            gates = [g for g, sid in enumerate(self.gate_spool_id) if sid == spool_id]
+            if len(gates) != 1:
+                raise MmuError("T%d requires spool ID %d on exactly one gate, found %d" % (tool, spool_id, len(gates)))
+            gate = gates[0]
+            if self.gate_status[gate] == GATE_EMPTY:
+                raise MmuError("T%d requires spool ID %d but gate %d is empty" % (tool, spool_id, gate))
+            mapping[tool] = gate
+            resolved[tool] = spool_id
+
+        if mapping != self.ttg_map:
+            self.mmu.wrap_gcode_command("MMU_TTG_MAP MAP=%s QUIET=1" % ','.join(map(str, mapping)), exception=None)
+        for tool, spool_id in resolved.items():
+            tools[str(tool)]['spool_id'] = spool_id
+            self.mmu.log_always("T%d --> G%d (spool ID %d)" % (tool, mapping[tool], spool_id))
+
+
     def automap_gate(self, tool, strategy):
         if tool is None:
             self.mmu.log_error("Automap tool called without a tool argument")
             return
         tool_to_remap = self.slicer_tool_map['tools'][str(tool)]
-
-        # strategy checks
-        if strategy in ['spool_id']:
-            self.mmu.log_error("'%s' automapping strategy is not yet supported. Support for this feature is on the way, please be patient." % strategy)
-            return
 
         # Create printable strategy string
         strategy_str = strategy.replace("_", " ").title()
@@ -908,9 +939,6 @@ class MmuGateMaps:
         if strategy == AUTOMAP_FILAMENT_NAME:
             search_in = self.gate_filament_name
             tool_field = 'name'
-        elif strategy == AUTOMAP_SPOOL_ID:
-            search_in = self.gate_spool_id
-            tool_field = 'spool_id' # Placeholders for future support
         elif strategy == AUTOMAP_MATERIAL:
             search_in = self.gate_material
             tool_field = 'material'
