@@ -3137,6 +3137,114 @@ def gcode_processed_already(file_path):
         return mmu_regex.match(line)
 
 
+def _parse_filament_names(value):
+    # Slicers use both separators. Only split outside double quotes, keeping
+    # empty slots so the virtual-slot mask still indexes the original tools.
+    names = []
+    start = 0
+    for token in re.finditer(r'"(?:\\.|[^"\\])*"|[,;]', value):
+        if token.group() in (',', ';'):
+            names.append(value[start:token.start()].strip())
+            start = token.end()
+    names.append(value[start:].strip())
+    return [re.sub(r'\\(["\\])', r'\1', name[1:-1])
+            if len(name) >= 2 and name[0] == name[-1] == '"' else name for name in names]
+
+
+def _format_filament_names(names):
+    # Klipper removes quotes before MMU_START_SETUP sees the list. Escape
+    # embedded commas only for marked lists, leaving legacy percent text alone.
+    if not names:
+        return ''
+    if any(',' in name for name in names) or names[0].startswith('!hh1!'):
+        value = '!hh1!' + ','.join(name.replace('%', '%25').replace(',', '%2C') for name in names)
+    else:
+        value = ','.join(names)
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+PIPSPOOL_BEGIN = '; PipSpool: begin managed spool ID'
+PIPSPOOL_END = '; PipSpool: end managed spool ID'
+PIPSPOOL_COMMAND = re.compile(r'SET_ACTIVE_SPOOL\s+ID=([0-9]+)')
+SPOOL_PLACEHOLDER = 'SPOOL_IDS=!spool_ids!'
+START_SETUP = re.compile(r'^\s*MMU_START_SETUP(?=\s|$)', re.IGNORECASE)
+END_PRINT = re.compile(r'^\s*MMU_END(?=\s|[;#]|$)', re.IGNORECASE)
+
+
+def _pipspool_ids(value):
+    # Orca stores a semicolon-separated vector of C-style strings. A quoted
+    # script can itself contain semicolons, escaped quotes and newlines.
+    if PIPSPOOL_BEGIN not in value:
+        return []
+    ids = []
+    field = re.compile(r'\s*("(?:\\.|[^"\\])*"|[^;"]*)\s*(;|$)')
+    while True:
+        match = field.match(value)
+        if not match:
+            return ['invalid']
+        script, sep = match.groups()
+        if script.startswith('"'):
+            script = re.sub(r'\\(.)', lambda m: '\n' if m[1] == 'n' else m[1], script[1:-1])
+        lines = [line.strip() for line in script.splitlines()]
+        sid = ''
+        if PIPSPOOL_BEGIN in lines:
+            i = lines.index(PIPSPOOL_BEGIN)
+            cmd = PIPSPOOL_COMMAND.fullmatch(lines[i + 1]) if i + 1 < len(lines) else None
+            if (cmd and lines[i + 2:i + 3] == [PIPSPOOL_END] and
+                    lines.count(PIPSPOOL_BEGIN) == lines.count(PIPSPOOL_END) == 1):
+                sid = cmd[1]
+            else:
+                sid = 'invalid'  # Let spool_id validation reject ambiguous used slots.
+        ids.append(sid)
+        if not sep:
+            return ids
+        value = value[match.end():]
+
+
+def _setup_spool_ids(line, setup, spool_ids):
+    # Skip quoted profile names and comments when looking for an explicit list.
+    ids = 'SPOOL_IDS=' + ','.join(spool_ids) if any(spool_ids) else ''
+    for token in re.finditer(r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'#;])+|[#;]""", line):
+        arg = token.group()
+        if arg in ('#', ';'):
+            break
+        if arg == SPOOL_PLACEHOLDER:
+            return line[:token.start()] + ids + line[token.end():]
+        if arg.upper().startswith('SPOOL_IDS='):
+            return line
+    if ids:
+        return line[:setup.end()] + ' ' + ids + line[setup.end():]
+    return line
+
+
+def _pipspool_lines(infile, spool_ids):
+    # The upload process doesn't know the print-time strategy. Route only
+    # exact managed blocks after setup through a conditional Klipper macro.
+    setup = False
+    pending = []
+    for line in infile:
+        if not setup:
+            start = START_SETUP.match(line)
+            if start:
+                setup = True
+                line = _setup_spool_ids(line, start, spool_ids)
+        elif END_PRINT.match(line):
+            setup = False
+        if pending:
+            if len(pending) == 1 and PIPSPOOL_COMMAND.fullmatch(line.strip()):
+                pending.append(line)
+                continue
+            if len(pending) == 2 and line.strip() == PIPSPOOL_END:
+                pending[1] = pending[1].replace('SET_ACTIVE_SPOOL', '_MMU_PIPSPOOL_ACTIVATE', 1)
+            yield from pending
+            pending.clear()
+        if setup and line.strip() == PIPSPOOL_BEGIN:
+            pending.append(line)
+        else:
+            yield line
+    yield from pending
+
+
 def parse_gcode_file(file_path):
     slicer_regex = re.compile(SLICER_REGEX, re.IGNORECASE)
     orca_version_regex = re.compile(ORCASLICER_VERSION_REGEX, re.IGNORECASE)
@@ -3152,6 +3260,9 @@ def parse_gcode_file(file_path):
     materials = []
     purge_volumes = []
     filament_names = []
+    spool_ids = None
+    has_setup = False
+    spool_placeholder = False
     flush_multiplier = 1.0 # Initialize flush_multiplier to 1.0
 
     is_mixed_mask = []
@@ -3209,6 +3320,18 @@ def parse_gcode_file(file_path):
 
         with open(file_path, 'r') as in_file:
             for line in in_file:
+                if not has_setup and START_SETUP.match(line):
+                    has_setup = True
+                    spool_placeholder = SPOOL_PLACEHOLDER in line
+                if line.startswith('; filament_start_gcode ='):
+                    ids = _pipspool_ids(line.partition('=')[2].strip())
+                    # Never let a later metadata row silently replace or erase a map.
+                    # Defer the error so explicit IDs and other strategies still work.
+                    if spool_ids is None:
+                        spool_ids = ids
+                    elif ids != spool_ids:
+                        spool_ids = ['conflict']
+
                 # !referenced_tools! and !total_toolchanges! processing
                 if not has_tools_placeholder and METADATA_TOOL_DISCOVERY in line:
                     has_tools_placeholder = True
@@ -3304,8 +3427,7 @@ def parse_gcode_file(file_path):
                 if not found_filament_names:
                     match = filament_names_regex.match(line)
                     if match:
-                        filament_names_csv = [e.strip() for e in re.split(',|;', match.group(2).strip())]
-                        filament_names.extend(filament_names_csv)
+                        filament_names = _parse_filament_names(match.group(2))
                         found_filament_names = True
 
                 # !filament_is_mixed! processing (OrcaSlicer virtual-slot mask)
@@ -3314,6 +3436,9 @@ def parse_gcode_file(file_path):
                     if match:
                         is_mixed_mask = [int(t.strip()) for t in match.group(1).split(",")]
                         found_is_mixed = True
+
+    if spool_ids is None:
+        spool_ids = []
 
     # Drop virtual (mixed) filament slots so per-tool metadata reflects only physical
     # tools. Mixed slots never appear as T-numbers in the body (they resolve to their
@@ -3328,6 +3453,8 @@ def parse_gcode_file(file_path):
                 temps = [temps[i] for i in keep]
             if len(materials) == n:
                 materials = [materials[i] for i in keep]
+            if len(spool_ids) == n:
+                spool_ids = [spool_ids[i] for i in keep]
             if len(filament_names) == n:
                 filament_names = [filament_names[i] for i in keep]
 
@@ -3351,11 +3478,13 @@ def parse_gcode_file(file_path):
                     ]
                 # Unknown shape: leave unchanged; MMU will report its own error.
 
-    return (has_tools_placeholder or has_total_toolchanges or has_colors_placeholder or has_temps_placeholder or has_materials_placeholder or has_purge_volumes_placeholder or filament_names_placeholder,
-            sorted(tools_used), total_toolchanges, colors, temps, materials, purge_volumes, filament_names, slicer)
+    return (spool_placeholder or (has_setup and bool(spool_ids)) or has_tools_placeholder or
+            has_total_toolchanges or has_colors_placeholder or has_temps_placeholder or
+            has_materials_placeholder or has_purge_volumes_placeholder or filament_names_placeholder,
+            sorted(tools_used), total_toolchanges, colors, temps, materials, purge_volumes, filament_names, slicer, spool_ids)
 
 
-def process_file(input_filename, output_filename, insert_nextpos, tools_used, total_toolchanges, colors, temps, materials, purge_volumes, filament_names):
+def process_file(input_filename, output_filename, insert_nextpos, tools_used, total_toolchanges, colors, temps, materials, purge_volumes, filament_names, spool_ids):
 
     t_pattern = re.compile(T_PATTERN)
     g1_pattern = re.compile(G1_PATTERN)
@@ -3366,7 +3495,7 @@ def process_file(input_filename, output_filename, insert_nextpos, tools_used, to
         slicer_params = '' # Store slicer parameters from the "T" line
         outfile.write(f'{HAPPY_HARE_FINGERPRINT}\n')
 
-        for line in infile:
+        for line in _pipspool_lines(infile, spool_ids):
             line = add_placeholder(line, tools_used, total_toolchanges, colors, temps, materials, purge_volumes, filament_names)
             if tool is not None:
                 # Buffer subsequent lines after a "T" line until next "G1" x,y move line is found
@@ -3435,7 +3564,7 @@ def add_placeholder(line, tools_used, total_toolchanges, colors, temps, material
         if METADATA_PURGE_VOLUMES in line:
             line = line.replace(METADATA_PURGE_VOLUMES, ",".join(map(str, purge_volumes)))
         if METADATA_FILAMENT_NAMES in line:
-            line = line.replace(METADATA_FILAMENT_NAMES, ",".join(map(str, filament_names)))
+            line = line.replace(METADATA_FILAMENT_NAMES, _format_filament_names(filament_names))
     else:
         if METADATA_BEGIN_PURGING in line:
             line = line + "_MMU_STEP_SET_ACTION STATE=12\n"
@@ -3460,10 +3589,10 @@ def main(path, filename, insert_placeholders=False, insert_nextpos=False):
             try:
                 if insert_placeholders:
                     start = time.time()
-                    has_placeholder, tools_used, total_toolchanges, colors, temps, materials, purge_volumes, filament_names, slicer = parse_gcode_file(file_path)
+                    has_placeholder, tools_used, total_toolchanges, colors, temps, materials, purge_volumes, filament_names, slicer, spool_ids = parse_gcode_file(file_path)
                     metadata.logger.info("Reading placeholders took %.2fs. Detected gcode by slicer: %s" % (time.time() - start, slicer))
                 else:
-                    tools_used = total_toolchanges = colors = temps = materials = purge_volumes = filament_names = slicer = None
+                    tools_used = total_toolchanges = colors = temps = materials = purge_volumes = filament_names = slicer = spool_ids = None
                     has_placeholder = False
 
                 if (insert_nextpos and tools_used is not None and len(tools_used) > 0) or has_placeholder:
@@ -3473,7 +3602,7 @@ def main(path, filename, insert_placeholders=False, insert_nextpos=False):
                         msg.append("Writing MMU placeholders")
                     if insert_nextpos:
                         msg.append("Inserting next position to tool changes")
-                    process_file(file_path, tmp_file, insert_nextpos, tools_used, total_toolchanges, colors, temps, materials, purge_volumes, filament_names)
+                    process_file(file_path, tmp_file, insert_nextpos, tools_used, total_toolchanges, colors, temps, materials, purge_volumes, filament_names, spool_ids)
                     metadata.logger.info("mmu_server: %s took %.2fs" % (",".join(msg), time.time() - start))
 
                     # Move temporary file back in place

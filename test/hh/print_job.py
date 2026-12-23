@@ -78,7 +78,7 @@ def prepare(path, mmu, workdir, builtin=False):
         return _read(path), 'already processed by Happy Hare, played as written'
 
     (_has_placeholder, tools, total_toolchanges, colors, temps, materials, purge_volumes,
-     names, slicer) = mmu_server.parse_gcode_file(source)
+     names, slicer, spool_ids) = mmu_server.parse_gcode_file(source)
     if slicer is None:
         # What Moonraker would do too: the preprocessor only acts on files it can attribute
         return _read(source), 'no recognised slicer header, played unprocessed'
@@ -99,7 +99,7 @@ def prepare(path, mmu, workdir, builtin=False):
     # process_file() reads the preprocessor script's own global `args`
     mmu_server.args = SimpleNamespace(average_toolchange_time=0.)
     mmu_server.process_file(source, out, True, tools, total_toolchanges, colors, temps,
-                            materials, purge_volumes, names)
+                            materials, purge_volumes, names, spool_ids)
     note = 'processed by the Happy Hare preprocessor (%s)' % slicer
     if builtin:
         note = 'molded to %d gates, then %s' % (mmu.num_gates, note)
